@@ -1,3 +1,5 @@
+import json
+
 from audio2text import markdown as md
 
 
@@ -48,3 +50,19 @@ def test_write_atomic_utf8(tmp_path):
     md.write({"source": "x.wav", "title": "Ёлка", "speakers": {}, "segments": []}, out)
     assert out.read_bytes().decode("utf-8").startswith("# Ёлка\n")
     assert [p.name for p in out.parent.iterdir()] == ["встреча 1.md"]
+
+
+def test_write_speakers_one_line_per_speaker(tmp_path):
+    spk = {"SPEAKER_00": {"speech_s": 12.5, "embedding": [0.6, -0.8]},
+           "SPEAKER_01": {"speech_s": 3.0, "embedding": [1.0, 0.0]}}
+    p = md.write_speakers({"speakers": spk}, tmp_path / "итог.md", "nemo-titanet-small")
+    assert p == tmp_path / "итог.speakers.json"
+    text = p.read_text(encoding="utf-8")
+    assert json.loads(text) == {"model": "nemo-titanet-small", "speakers": spk}
+    assert len(text.splitlines()) == 4
+    assert sorted(x.name for x in tmp_path.iterdir()) == ["итог.speakers.json"]
+
+
+def test_write_speakers_none_without_speakers(tmp_path):
+    assert md.write_speakers({"speakers": {}}, tmp_path / "итог.md", "m") is None
+    assert list(tmp_path.iterdir()) == []

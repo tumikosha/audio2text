@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 PARA_S = 60  # абзац без смены говорящего закрывается после этого срока на конце предложения
@@ -48,10 +49,31 @@ def to_markdown(doc: dict) -> str:
     return f"# {title}\n\n" + "\n".join(meta) + "\n\n" + "\n\n".join(body) + "\n"
 
 
-def write(doc: dict, out: Path) -> None:
-    """Markdown в out, UTF-8, атомарно: сначала .tmp рядом, затем замена."""
+def _write_atomic(text: str, out: Path) -> None:
+    """text в out, UTF-8, атомарно: сначала .tmp рядом, затем замена."""
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_name(f".{out.name}.tmp")
-    tmp.write_text(to_markdown(doc), encoding="utf-8", newline="\n")
+    tmp.write_text(text, encoding="utf-8", newline="\n")
     tmp.replace(out)
+
+
+def write(doc: dict, out: Path) -> None:
+    """Markdown в out."""
+    _write_atomic(to_markdown(doc), out)
+
+
+def speakers_path(out: Path) -> Path:
+    """итог.md -> итог.speakers.json."""
+    return Path(out).with_suffix(".speakers.json")
+
+
+def write_speakers(doc: dict, out: Path, model: str) -> Path | None:
+    """Голосовые отпечатки в итог.speakers.json: {"model", "speakers": {SPEAKER_xx: {speech_s, embedding}}};
+    embedding — средний L2-нормированный вектор окон говорящего. Говорящих нет (субтитры): файл не пишется, None."""
+    if not doc.get("speakers"):
+        return None
+    p = speakers_path(out)
+    rows = ",\n".join(f"  {json.dumps(k)}: {json.dumps(v)}" for k, v in doc["speakers"].items())  # строка на говорящего
+    _write_atomic(f'{{"model": {json.dumps(model)}, "speakers": {{\n{rows}\n}}}}\n', p)
+    return p

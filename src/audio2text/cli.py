@@ -15,7 +15,7 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from . import media, models, pipeline, sources
-from .markdown import write
+from .markdown import write, write_speakers
 from .progress import spinner
 
 
@@ -151,8 +151,11 @@ def run(a, work: Path) -> int:
         _check_free(a, out, src)
         doc = pipeline.transcribe_file(src, model=asr_model)
     write(doc, out)
+    prints = write_speakers(doc, out, models.SPEAKER.name)
     spk = f", speakers: {len(doc['speakers'])}" if doc.get("speakers") else ""
     print(f"segments {len(doc['segments'])}{spk}", flush=True)
+    if prints:
+        print(f"voiceprints: \"{prints.resolve()}\"", flush=True)
     jobs = []
     if a.mp3:
         mp3 = out.with_suffix(".mp3")

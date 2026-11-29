@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -248,7 +249,8 @@ def test_cli_url_video_and_mp3_from_one_download(monkeypatch, capsys, iso):
     assert calls == ["download_video", ("transcribe", "src.mp4"), ("mp3", "src.mp4")]
     assert (iso / "Лекция тема 1.mp4").read_bytes() == b"video"
     assert (iso / "Лекция тема 1.mp3").read_bytes() == b"mp3 of video"
-    assert sorted(p.name for p in iso.iterdir()) == ["Лекция тема 1.md", "Лекция тема 1.mp3", "Лекция тема 1.mp4"]
+    assert sorted(p.name for p in iso.iterdir()) == ["Лекция тема 1.md", "Лекция тема 1.mp3", "Лекция тема 1.mp4",
+                                                  "Лекция тема 1.speakers.json"]
     out = capsys.readouterr().out
     assert f'saved: "{iso / "Лекция тема 1.mp3"}"\n' in out and f'saved: "{iso / "Лекция тема 1.mp4"}"\n' in out
     assert out.endswith(f'result: "{iso / "Лекция тема 1.md"}"\n')
@@ -346,3 +348,22 @@ def test_cli_second_replace_fails_removes_first_and_keeps_video(tmp_path, monkey
     assert "cannot save video: Лекция тема 1.mp4: No space left on device" in capsys.readouterr().err
     assert sorted(p.name for p in iso.iterdir()) == ["Лекция тема 1.md"]
     assert (cli.work_dir(URL, None) / "video" / "src.mp4").read_bytes() == b"video"  # back in work: no re-download
+
+
+def test_cli_file_writes_voiceprints(tmp_path, monkeypatch, capsys, iso):
+    src = tmp_path / "встреча.m4a"
+    src.write_bytes(b"m4a")
+    monkeypatch.setattr(pipeline, "transcribe_file", lambda path, log=print, model=None: _doc(path))
+    assert cli.main([str(src)]) == 0
+    data = json.loads((iso / "встреча.speakers.json").read_text(encoding="utf-8"))
+    assert data == {"model": "nemo-titanet-small", "speakers": {"SPEAKER_00": {"speech_s": 1.0, "embedding": []}}}
+    out = capsys.readouterr().out
+    assert f'voiceprints: "{iso / "встреча.speakers.json"}"\n' in out
+    assert out.endswith(f'result: "{iso / "встреча.md"}"\n')
+
+
+def test_cli_url_captions_no_voiceprints(monkeypatch, capsys, iso):
+    _fake_url(monkeypatch, [])
+    assert cli.main([URL]) == 0
+    assert [p.name for p in iso.iterdir()] == ["Лекция тема 1.md"]
+    assert "voiceprints" not in capsys.readouterr().out
