@@ -11,20 +11,20 @@ from . import asr, asr_mlx, diarize, media, models, vad
 from .progress import spinner
 from .markdown import _hms
 
-HEAD_S = 60.0  # скорость меряется на первых ≤ HEAD_S секундах
-HEAD_MIN_S = 30.0  # ... но не меньше этого, иначе замер шумный
-GAP_S = 0.8  # пауза между кусками VAD шире этого (порог склейки vad_chunks): там можно резать
+HEAD_S = 60.0  # файл не длиннее этого распознаётся сразу, без оценки времени
+HEAD_SPEECH_S = 30.0  # скорость меряется на первых кусках VAD, где речи набралось не меньше этого
 
 
-def head_cut(chunks: list[list[float]]) -> float | None:
-    """Точка разреза в тишине между кусками VAD, в [HEAD_MIN_S, HEAD_S]: середина последней паузы шире GAP_S.
-    None — такой паузы нет."""
-    cut = None
-    for (_, b), (c, _) in zip(chunks, chunks[1:]):
-        mid = (b + c) / 2
-        if c - b > GAP_S and HEAD_MIN_S <= mid <= HEAD_S:
-            cut = mid
-    return cut
+def head_count(chunks: list[list[float]]) -> int:
+    """Сколько первых кусков VAD взять на замер скорости: пока речи в них меньше HEAD_SPEECH_S. Замер по речи, а не
+    по первым секундам файла: в записи, где речь начинается через минуты (заставка, музыка, ожидание), первые
+    секунды почти ничего не стоят, и оценка выходила в разы меньше настоящего времени."""
+    speech = 0.0
+    for k, (a, b) in enumerate(chunks):
+        speech += b - a
+        if speech >= HEAD_SPEECH_S:
+            return k + 1
+    return len(chunks)
 
 
 def _bar(dur: float, done: float = 0.0) -> tqdm:
@@ -81,23 +81,30 @@ def transcribe_file(path: Path, log=print, model: models.AsrChoice | None = None
         with spinner("finding speech"):
             chunks = vad.vad_chunks(audio, vad_dir)
         vad_took = time.monotonic() - t0  # VAD всего файла: прибавляется к оценке один раз, не масштабируется
-        cut = head_cut(chunks)
-        head_s = cut or HEAD_S
+        k = head_count(chunks)
+        head_speech = sum(b - a for a, b in chunks[:k])
         t1 = time.monotonic()
         with spinner("estimating time"):
-            if cut:
-                head = asr.transcribe(rec, audio, vad_dir, chunks=[c for c in chunks if c[1] <= cut])
-            else:  # нет паузы для разреза: замер на первых HEAD_S с, потом всё заново
-                asr.transcribe(rec, audio[:int(HEAD_S * media.SR)], vad_dir)
-        took = time.monotonic() - t1
-        log(f"duration {_hms(dur)}, estimate ~{max(1, round((took / head_s * dur + vad_took) / 60))} min")
-        with _bar(dur, cut or 0.0) as bar:  # полоса после строки оценки: вывод не перемешивается
-            if cut:
-                segs = head + asr.transcribe(rec, audio, vad_dir, chunks=[c for c in chunks if c[0] >= cut], bar=bar)
-            else:
-                segs = asr.transcribe(rec, audio, vad_dir, chunks=chunks, bar=bar)
+            # куски VAD декодируются независимо: первые k идут в итог, замер не повторяется
+            head = asr.transcribe(rec, audio, vad_dir, chunks=chunks[:k])
+            took = time.monotonic() - t1
+            # говорящие: эмбеддинги окон тех же кусков (доли секунды), скорость — секунды на окно
+            head_wins = diarize.speech_windows(head, dur)[1]
+            t2 = time.monotonic()
+            if head_wins:
+                diarize.embed(extractor, audio, head_wins, progress=False)
+            spk_rate = (time.monotonic() - t2) / len(head_wins) if head_wins else None
+        spk_head = spk_rate * len(head_wins) if spk_rate else 0.0
+        speech = sum(b - a for a, b in chunks)
+        est = vad_took + ((took + spk_head) / head_speech * speech if head_speech else 0.0)
+        log(f"duration {_hms(dur)}, speech {_hms(speech)}, estimate ~{_hms(est)}")
+        with _bar(dur, chunks[k - 1][1] if k else 0.0) as bar:  # полоса после строки оценки: вывод не перемешивается
+            segs = head + asr.transcribe(rec, audio, vad_dir, chunks=chunks[k:], bar=bar)
             bar.update(bar.total - bar.n)  # хвост после последнего куска VAD
-    log(f"transcribed in {_hms(time.monotonic() - t0)}, finding speakers")
+    eta = ""
+    if dur > HEAD_S and spk_rate:
+        eta = f", estimate ~{_hms(spk_rate * len(diarize.speech_windows(segs, dur)[1]))}"
+    log(f"transcribed in {_hms(time.monotonic() - t0)}, finding speakers{eta}")
     segs, speakers = diarize.diarize(extractor, audio, segs)
     log(f"done in {_hms(time.monotonic() - t0)}")
     return {"source": str(path), "transcript": f"локально, {model.label}", "audio_s": round(dur, 1), "speakers": speakers,

@@ -6,17 +6,16 @@ from audio2text import asr, asr_mlx, diarize, media, models, pipeline, vad
 from audio2text.media import SR
 
 
-def test_head_cut_last_wide_gap_in_window():
-    chunks = [[0.0, 20.0], [20.5, 40.0], [42.0, 55.0], [57.0, 61.0], [65.0, 90.0]]
-    assert pipeline.head_cut(chunks) == 56.0  # gap 40-42 too early to win, 61-65 mid 63 > 60, 20-20.5 too narrow
+def test_head_count_by_speech():
+    chunks = [[0.0, 20.0], [20.5, 40.0], [42.0, 55.0]]
+    assert pipeline.head_count(chunks) == 2           # 20 + 19.5 >= 30 s of speech
+    assert pipeline.head_count([[281.0, 283.0], [291.0, 301.0], [302.0, 324.0], [328.0, 336.0]]) == 3  # late start
+    assert pipeline.head_count([[0.0, 5.0]]) == 1      # little speech: all of it
+    assert pipeline.head_count([]) == 0
 
 
-def test_head_cut_none():
-    assert pipeline.head_cut([[0.0, 30.0], [30.3, 60.0], [60.2, 90.0]]) is None
-
-
-def _fake(monkeypatch, dur, chunks, vad_s=0.0):
-    """Fake clock: VAD over the whole file takes vad_s, ASR runs at 1 s per 1 s of audio."""
+def _fake(monkeypatch, dur, chunks, vad_s=0.0, win_s=0.0):
+    """Fake clock: VAD over the whole file takes vad_s, ASR runs at 1 s per 1 s of audio, a speaker window win_s."""
     calls = []
     logs = []
     clock = [0.0]
@@ -31,11 +30,19 @@ def _fake(monkeypatch, dur, chunks, vad_s=0.0):
     monkeypatch.setattr(diarize, "load_extractor", lambda d, n: "ext")
     monkeypatch.setattr(vad, "vad_chunks", vad_chunks)
 
+    def embed(ext, audio, wins, progress=True):
+        clock[0] += win_s * len(wins)
+    monkeypatch.setattr(diarize, "embed", embed)
+
     def transcribe(rec, audio, vad_dir, max_len=30.0, chunks=None, bar=None):
-        a, b = (chunks[0][0], chunks[-1][1]) if chunks else (0.0, len(audio) / SR)
-        clock[0] += b - a
-        calls.append((a, b) if chunks else round(b, 2))
-        return [{"s": a, "e": b, "text": "a."}]
+        """1 s of clock per 1 s of speech (chunk lengths); one segment per chunk."""
+        if chunks is None:
+            calls.append(round(len(audio) / SR, 2))
+            clock[0] += len(audio) / SR
+            return [{"s": 0.0, "e": len(audio) / SR, "text": "a."}]
+        calls.append([tuple(c) for c in chunks])
+        clock[0] += sum(b - a for a, b in chunks)
+        return [{"s": a, "e": b, "text": "a."} for a, b in chunks]
 
     monkeypatch.setattr(asr, "transcribe", transcribe)
     monkeypatch.setattr(diarize, "diarize",
@@ -44,19 +51,20 @@ def _fake(monkeypatch, dur, chunks, vad_s=0.0):
 
 
 def test_transcribe_file_split_no_double_work(monkeypatch, tmp_path):
-    calls, logs = _fake(monkeypatch, 300.0, [[0.0, 50.0], [52.0, 300.0]])
+    calls, logs = _fake(monkeypatch, 300.0, [[0.0, 20.0], [20.5, 40.0], [52.0, 300.0]])
     doc = pipeline.transcribe_file(tmp_path / "a.wav", log=logs.append)
-    assert calls == [(0.0, 50.0), (52.0, 300.0)]  # chunks from the one VAD pass, no second VAD, no shift
-    assert [(s["s"], s["e"]) for s in doc["segments"]] == [(0.0, 50.0), (52.0, 300.0)]
+    assert calls == [[(0.0, 20.0), (20.5, 40.0)], [(52.0, 300.0)]]  # one VAD pass, the head is not decoded again
+    assert [(s["s"], s["e"]) for s in doc["segments"]] == [(0.0, 20.0), (20.5, 40.0), (52.0, 300.0)]
     assert doc["transcript"] == "локально, parakeet-tdt-0.6b-v3" and doc["audio_s"] == 300.0
-    assert any(m.startswith("duration 0:05:00, estimate ~") and m.endswith(" min") for m in logs)
 
 
-def test_transcribe_file_no_gap_measures_then_full(monkeypatch, tmp_path):
-    calls, logs = _fake(monkeypatch, 300.0, [[0.0, 300.0]])
-    doc = pipeline.transcribe_file(tmp_path / "a.wav", log=logs.append)
-    assert calls == [60.0, (0.0, 300.0)]
-    assert [(s["s"], s["e"]) for s in doc["segments"]] == [(0.0, 300.0)]
+def test_estimate_scales_by_speech_not_file_length(monkeypatch, tmp_path):
+    """Speech starts at 281 s (week 3 of a real call): the head is the first 30 s of speech, not the silent minute."""
+    chunks = [[281.0, 301.0], [302.0, 324.0]] + [[float(t), t + 20.0] for t in range(330, 5390, 25)]
+    calls, logs = _fake(monkeypatch, 5394.0, chunks)
+    pipeline.transcribe_file(tmp_path / "a.wav", log=logs.append)
+    speech = sum(b - a for a, b in chunks)
+    assert f"duration 1:29:54, speech {pipeline._hms(speech)}, estimate ~{pipeline._hms(speech)}" in logs
 
 
 def test_transcribe_file_short_once(monkeypatch, tmp_path):
@@ -67,10 +75,10 @@ def test_transcribe_file_short_once(monkeypatch, tmp_path):
 
 
 def test_estimate_does_not_scale_full_file_vad(monkeypatch, tmp_path):
-    """Head 51 s of ASR (cut at 51) takes 50 s -> 300 s of audio ~ 294 s; full-file VAD 60 s is added once, not x6."""
-    calls, logs = _fake(monkeypatch, 300.0, [[0.0, 50.0], [52.0, 300.0]], vad_s=60.0)
+    """Head 39.5 s of speech takes 39.5 s -> 287.5 s of speech; full-file VAD 60 s is added once, not scaled."""
+    calls, logs = _fake(monkeypatch, 300.0, [[0.0, 20.0], [20.5, 40.0], [52.0, 300.0]], vad_s=60.0)
     pipeline.transcribe_file(tmp_path / "a.wav", log=logs.append)
-    assert "duration 0:05:00, estimate ~6 min" in logs  # (50 / 51 * 300 + 60) / 60 = 5.9; scaled VAD would be ~11
+    assert "duration 0:05:00, speech 0:04:48, estimate ~0:05:48" in logs  # 287.5 + 60; scaled VAD would be ~8 min
 
 
 def test_transcribe_file_user_folder(monkeypatch, tmp_path):
@@ -144,3 +152,16 @@ def test_transcribe_file_gpu_auto_load_error_falls_back(monkeypatch, tmp_path):
                                    model=models.AsrChoice("m" + models.GPU_SUFFIX, model=models.ASR, mlx="org/m"))
     assert "GPU recognition unavailable (RuntimeError: metal), using cpu" in logs
     assert doc["transcript"] == "локально, m"
+
+
+def test_estimate_includes_speakers(monkeypatch, tmp_path):
+    """Head 39.5 s of speech: ASR 39.5 s, speakers 0.1 s per window; both lines count speaker time."""
+    chunks = [[0.0, 20.0], [20.5, 40.0], [52.0, 300.0]]
+    calls, logs = _fake(monkeypatch, 300.0, chunks, win_s=0.1)
+    pipeline.transcribe_file(tmp_path / "a.wav", log=logs.append)
+    head_wins = len(diarize.windows({0: (0.0, 20.0), 1: (20.5, 40.0)}, 300.0))
+    all_wins = len(diarize.windows({i: tuple(c) for i, c in enumerate(chunks)}, 300.0))
+    est = (39.5 + 0.1 * head_wins) / 39.5 * 287.5
+    assert f"duration 0:05:00, speech 0:04:48, estimate ~{pipeline._hms(est)}" in logs
+    line = [x for x in logs if x.startswith("transcribed in")][0]
+    assert line.endswith(f"finding speakers, estimate ~{pipeline._hms(0.1 * all_wins)}")

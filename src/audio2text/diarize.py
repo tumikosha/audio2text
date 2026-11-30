@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -39,16 +40,29 @@ MID_MERGE_COS = 0.56
 SHORT_WINDOWS = 20
 SHORT_SIL_MIN = 0.33
 SHORT_MERGE_COS = 0.55
+# Embeddings: several one-thread extractors in parallel threads, each taking every k-th window. One extractor with
+# 16 threads spends its time in per-call overhead on 1.5-s windows: M4 Max, 684 windows of a 9-min record — 13.2 s
+# with one 16-thread extractor, 1.3 s with 8 one-thread ones, 1.0 s with 16; the embeddings are the same. One
+# extractor holds ~49 MB, so at most MAX_WORKERS of them (~0.4 GB).
+MAX_WORKERS = 8
 SIL_MAX_N = 2000   # silhouette on at most this many windows (even stride): a 2-h call has ~8k, n x n would be ~0.5 GB
 
 
-def load_extractor(model_dir: Path, threads: int) -> sherpa_onnx.SpeakerEmbeddingExtractor:
+class Extractors:
+    """min(threads, MAX_WORKERS) one-thread extractors of one model, for embed() to run in parallel."""
+
+    def __init__(self, extractors: list):
+        self.extractors = extractors
+        self.dim = extractors[0].dim
+
+
+def load_extractor(model_dir: Path, threads: int) -> Extractors:
     """Speaker embedding model: the single .onnx file in model_dir."""
     onnx = sorted(Path(model_dir).glob("*.onnx"))
     if len(onnx) != 1:
         raise SystemExit(f"the speaker model folder must hold exactly one .onnx: {model_dir}")
-    cfg = sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=str(onnx[0]), num_threads=threads, provider="cpu")
-    return sherpa_onnx.SpeakerEmbeddingExtractor(cfg)
+    cfg = sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=str(onnx[0]), num_threads=1, provider="cpu")
+    return Extractors([sherpa_onnx.SpeakerEmbeddingExtractor(cfg) for _ in range(max(1, min(threads, MAX_WORKERS)))])
 
 
 def windows(spans, total_s):
@@ -68,24 +82,43 @@ def windows(spans, total_s):
     return out
 
 
-def embed(extractor, audio, wins) -> np.ndarray:
-    """L2-normalised embeddings, one row per window; one stream at a time, each window zero-padded to WIN_S.
-    Progress bar in stderr, off when it is not a terminal."""
+def embed(extractor, audio, wins, progress: bool = True) -> np.ndarray:
+    """L2-normalised embeddings, one row per window, each window zero-padded to WIN_S. extractor: Extractors (its
+    extractors in parallel threads, each on every k-th window, one stream at a time) or one extractor.
+    Progress bar in stderr, off when it is not a terminal or progress is False."""
+    exts = getattr(extractor, "extractors", [extractor])
     n = int(WIN_S * SR)
     out = np.zeros((len(wins), extractor.dim), np.float32)
-    chunk = np.zeros(n, np.float32)
-    for k, (_, s, _) in enumerate(tqdm(wins, desc="speakers", disable=None, leave=False,
-                                       bar_format="{desc}: {percentage:3.0f}%|{bar}| [{elapsed}<{remaining}]")):
-        a = max(0, int(s * SR))
-        piece = audio[a:a + n]
-        chunk[:] = 0.0
-        chunk[:len(piece)] = piece
-        st = extractor.create_stream()
-        st.accept_waveform(SR, chunk)
-        st.input_finished()
-        out[k] = extractor.compute(st)
+    bar = tqdm(total=len(wins), desc="speakers", disable=None if progress else True, leave=False,
+               bar_format="{desc}: {percentage:3.0f}%|{bar}| [{elapsed}<{remaining}]")
+
+    def work(w: int) -> None:
+        ext, chunk = exts[w], np.zeros(n, np.float32)
+        for k in range(w, len(wins), len(exts)):
+            a = max(0, int(wins[k][1] * SR))
+            piece = audio[a:a + n]
+            chunk[:] = 0.0
+            chunk[:len(piece)] = piece
+            st = ext.create_stream()
+            st.accept_waveform(SR, chunk)
+            st.input_finished()
+            out[k] = ext.compute(st)
+            bar.update(1)
+
+    with bar:
+        if len(exts) == 1:
+            work(0)
+        else:
+            with ThreadPoolExecutor(len(exts)) as pool:
+                list(pool.map(work, range(len(exts))))  # list: an error in a thread is raised here
     out /= np.maximum(np.linalg.norm(out, axis=1, keepdims=True), 1e-12)
     return out
+
+
+def speech_windows(segments: list[dict], total_s: float):
+    """(spans, windows) over the segments with text: spans {segment index: (start, end)}, windows as windows()."""
+    spans = {i: (s["s"], s["e"]) for i, s in enumerate(segments) if s["text"].strip()}
+    return spans, windows(spans, total_s)
 
 
 def cluster(e, k, restarts=20):
@@ -244,8 +277,7 @@ def first_speech_names(labels: dict[int, tuple[str | None, str | None]], segment
 def diarize(extractor, audio: np.ndarray, segments: list[dict]) -> tuple[list[dict], dict[str, dict]]:
     """Segments with `speaker` / `speaker_flag`, and {SPEAKER_xx: {speech_s, embedding}}; the speaker count is picked
     by silhouette and centroid merge (choose_labels). No segments with text: ([], {}) or the segments unlabelled."""
-    spans = {i: (s["s"], s["e"]) for i, s in enumerate(segments) if s["text"].strip()}
-    wins = windows(spans, len(audio) / SR)
+    spans, wins = speech_windows(segments, len(audio) / SR)
     emb = embed(extractor, audio, wins) if wins else np.zeros((0, extractor.dim), np.float32)
     if len(wins) < MIN_WINDOWS:  # too short to tell voices apart: one voice
         lab = np.zeros(len(wins), int)
