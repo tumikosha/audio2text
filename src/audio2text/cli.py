@@ -64,7 +64,8 @@ def _args(argv):
     ap.add_argument("--mp3", action="store_true", help="save the audio as mp3 next to the text (link or file)")
     ap.add_argument("--model", metavar="M",
                     help=f"speech recognition model: {', '.join(models.ASR_MODELS)} "
-                         f"(default {models.ASR_DEFAULT}) or a path to a model folder")
+                         f"(default {models.ASR_DEFAULT}) or a path to a model folder "
+                         "(sherpa-onnx for cpu, parakeet-mlx for gpu)")
     ap.add_argument("--device", choices=models.DEVICES, default="auto",
                     help="where to run speech recognition: gpu (Mac with Apple Silicon), cpu, "
                          "or auto (default: gpu when available)")

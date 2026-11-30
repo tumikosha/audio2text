@@ -34,13 +34,17 @@ def _bar(dur: float, done: float = 0.0) -> tqdm:
 
 
 def _gpu_recognizer(model: models.AsrChoice, log):
-    """Распознаватель MLX для model.mlx: из кэша, иначе скачать (строка о скачивании — не под спиннером).
-    Не скачался или не загрузился: явный --device gpu (strict) — ошибка; auto — строка в log и None (cpu)."""
+    """Распознаватель MLX для model.mlx: папка пользователя как есть; репозиторий — из кэша, иначе скачать (строка
+    о скачивании — не под спиннером). Не скачался или не загрузился: strict (явный --device gpu или другой модели
+    нет) — ошибка; иначе строка в log и None (cpu)."""
     try:
-        try:
-            folder = asr_mlx.ensure(model.mlx, log=None)
-        except asr_mlx.NotCached:
-            folder = asr_mlx.ensure(model.mlx, log=log)
+        if isinstance(model.mlx, Path):
+            folder = model.mlx
+        else:
+            try:
+                folder = asr_mlx.ensure(model.mlx, log=None)
+            except asr_mlx.NotCached:
+                folder = asr_mlx.ensure(model.mlx, log=log)
         with spinner("loading models"):
             return asr_mlx.load_recognizer(folder)
     except (SystemExit, Exception) as e:  # SystemExit — ошибка скачивания из asr_mlx.ensure

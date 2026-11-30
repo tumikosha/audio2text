@@ -111,6 +111,18 @@ def test_transcribe_file_gpu(monkeypatch, tmp_path):
     assert doc["transcript"] == "локально, m, GPU"
 
 
+def test_transcribe_file_gpu_local_folder(monkeypatch, tmp_path):
+    """MLX model folder of the user: loaded as is, nothing downloaded (no asr_mlx.ensure)."""
+    calls, logs = _fake(monkeypatch, 45.0, [])
+    monkeypatch.setattr(models, "ensure_all", lambda ms, log=print: [m.name for m in ms])
+    monkeypatch.setattr(asr_mlx, "ensure", lambda repo, log=print: (_ for _ in ()).throw(AssertionError("ensure")))
+    loaded = []
+    monkeypatch.setattr(asr_mlx, "load_recognizer", lambda d: loaded.append(d) or "rec")
+    model = models.AsrChoice("ft, GPU", mlx=tmp_path / "ft", strict=True)
+    doc = pipeline.transcribe_file(tmp_path / "a.wav", log=logs.append, model=model)
+    assert loaded == [tmp_path / "ft"] and doc["transcript"] == "локально, ft, GPU"
+
+
 def _gpu_breaks(monkeypatch, tmp_path, error):
     calls, logs = _fake(monkeypatch, 45.0, [])
     asked = []

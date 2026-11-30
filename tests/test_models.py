@@ -218,7 +218,8 @@ def test_resolve_asr_folder_missing_joiner(tmp_path: Path):
     d = _touch(tmp_path / "m", "encoder.int8.onnx", "decoder.int8.onnx", "tokens.txt")
     with pytest.raises(SystemExit) as e:
         models.resolve_asr(str(d))
-    assert str(e.value) == f"model folder {d} lacks files: joiner.onnx (or joiner.int8.onnx)"
+    assert str(e.value) == (f"model folder {d} lacks files: joiner.onnx (or joiner.int8.onnx); "
+                            "or config.json and model.safetensors of an MLX model")
 
 
 def test_resolve_asr_folder(tmp_path: Path, monkeypatch):
@@ -307,7 +308,54 @@ def test_resolve_asr_folder_runs_on_cpu(tmp_path: Path, gpu):
     assert models.resolve_asr(str(d), "auto").mlx is None
     with pytest.raises(SystemExit) as e:
         models.resolve_asr(str(d), "gpu")
-    assert str(e.value) == "--device gpu works only with the built-in models; a model folder runs on cpu"
+    assert str(e.value) == ("--device gpu works only with the built-in models or an MLX model folder; "
+                            "an ONNX model folder runs on cpu")
+
+
+ONNX = ("encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt")
+
+
+def test_resolve_asr_mlx_folder_gpu_only(tmp_path: Path, gpu):
+    """Folder with only an MLX model: GPU in auto too (even with little RAM), never falls back to cpu."""
+    d = _touch(tmp_path / "ft", *models.MLX_FILES)
+    gpu(True, ram=8 << 30)
+    for device in ("auto", "gpu"):
+        c = models.resolve_asr(str(d), device)
+        assert c.mlx == d and c.folder is None and c.model is None and c.strict
+        assert c.label == "ft" + models.GPU_SUFFIX
+    with pytest.raises(SystemExit) as e:
+        models.resolve_asr(str(d), "cpu")
+    assert str(e.value) == f"model folder {d} holds an MLX model: it runs only on gpu, not with --device cpu"
+    gpu(False)
+    with pytest.raises(SystemExit) as e:
+        models.resolve_asr(str(d), "auto")
+    assert str(e.value) == (f"model folder {d} holds an MLX model: it needs a Mac with Apple Silicon "
+                            "and the parakeet-mlx package")
+
+
+def test_resolve_asr_mlx_subfolder(tmp_path: Path, gpu):
+    """Layout <model>/mlx: found from the model folder; label is the model name, also when mlx/ is given."""
+    m = _touch(tmp_path / "ft" / "mlx", *models.MLX_FILES)
+    gpu(True)
+    for spec in (tmp_path / "ft", m):
+        c = models.resolve_asr(str(spec), "auto")
+        assert c.mlx == m and c.label == "ft" + models.GPU_SUFFIX
+
+
+def test_resolve_asr_folder_onnx_and_mlx(tmp_path: Path, gpu):
+    """ONNX + mlx/: cpu runs ONNX; GPU runs MLX, auto may fall back to the folder's ONNX model."""
+    d = _touch(tmp_path / "ft", *ONNX)
+    m = _touch(d / "mlx", *models.MLX_FILES)
+    gpu(True)
+    c = models.resolve_asr(str(d), "cpu")
+    assert c.folder == d and c.mlx is None and c.label == "ft"
+    c = models.resolve_asr(str(d), "auto")
+    assert c.mlx == m and c.folder == d and not c.strict
+    cpu = models.cpu_choice(c)
+    assert cpu.folder == d and cpu.mlx is None and cpu.label == "ft"
+    assert models.resolve_asr(str(d), "gpu").strict
+    gpu(True, ram=8 << 30)
+    assert models.resolve_asr(str(d), "auto").mlx is None
 
 
 def test_resolve_asr_auto_small_ram_is_cpu(gpu):
