@@ -1,4 +1,5 @@
-"""Распознавание речи: transducer (по умолчанию Parakeet int8) на sherpa-onnx (CPU) по кускам от VAD, batch 1."""
+"""Распознавание речи: transducer (по умолчанию Parakeet int8) на sherpa-onnx (CPU) по кускам от VAD, batch 1.
+На GPU Apple Silicon вместо sherpa — asr_mlx.Recognizer с тем же интерфейсом; всё ниже load_recognizer общее."""
 
 import os
 from pathlib import Path

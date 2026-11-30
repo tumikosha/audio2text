@@ -266,3 +266,82 @@ def test_resolve_asr_root_label(monkeypatch):
     monkeypatch.setattr(models, "asr_files", lambda folder: None)
     root = Path(Path.cwd().anchor)
     assert models.resolve_asr(str(root)).label == str(root)
+
+
+@pytest.fixture
+def gpu(monkeypatch):
+    from audio2text import asr_mlx
+    def set_(ok: bool, ram: int = 32 << 30):
+        monkeypatch.setattr(asr_mlx, "available", lambda: ok)
+        monkeypatch.setattr(models, "_ram", lambda: ram)
+    return set_
+
+
+def test_resolve_asr_gpu(gpu):
+    gpu(True)
+    for device in ("auto", "gpu"):
+        c = models.resolve_asr("parakeet-tdt-0.6b-v2", device)
+        assert c.mlx == "mlx-community/parakeet-tdt-0.6b-v2" and c.label == "parakeet-tdt-0.6b-v2, GPU"
+        assert c.strict == (device == "gpu")
+        cpu = models.cpu_choice(c)
+        assert cpu.label == "parakeet-tdt-0.6b-v2" and cpu.mlx is None and cpu.model is models.ASR_V2
+    assert models.resolve_asr(None, "cpu").mlx is None
+
+
+def test_resolve_asr_auto_without_gpu_is_cpu(gpu):
+    gpu(False)
+    c = models.resolve_asr(None, "auto")
+    assert c.mlx is None and c.model is models.ASR and c.label == "parakeet-tdt-0.6b-v3"
+
+
+def test_resolve_asr_gpu_unavailable(gpu):
+    gpu(False)
+    with pytest.raises(SystemExit) as e:
+        models.resolve_asr(None, "gpu")
+    assert str(e.value) == "--device gpu needs a Mac with Apple Silicon and the parakeet-mlx package"
+
+
+def test_resolve_asr_folder_runs_on_cpu(tmp_path: Path, gpu):
+    gpu(True)
+    d = _touch(tmp_path / "m", "encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt")
+    assert models.resolve_asr(str(d), "auto").mlx is None
+    with pytest.raises(SystemExit) as e:
+        models.resolve_asr(str(d), "gpu")
+    assert str(e.value) == "--device gpu works only with the built-in models; a model folder runs on cpu"
+
+
+def test_resolve_asr_auto_small_ram_is_cpu(gpu):
+    gpu(True, ram=8 << 30)
+    assert models.resolve_asr(None, "auto").mlx is None
+    assert models.resolve_asr(None, "gpu").mlx == "mlx-community/parakeet-tdt-0.6b-v3"  # explicit: allowed
+
+
+def test_mlx_revisions_pinned():
+    assert set(models.MLX_REVISIONS) == set(models.MLX_REPOS.values())
+    assert all(len(sha) == 40 for sha in models.MLX_REVISIONS.values())
+
+
+def test_mlx_ensure(monkeypatch, tmp_path):
+    """Cache first (offline, pinned revision, silent); only a cache miss downloads, after one log line."""
+    import huggingface_hub
+    from huggingface_hub.errors import LocalEntryNotFoundError
+    from audio2text import asr_mlx
+    monkeypatch.setenv("AUDIO2TEXT_CACHE", str(tmp_path))
+    repo = models.MLX_REPOS[models.ASR_DEFAULT]
+    cached, calls, logs = set(), [], []
+
+    def download(r, f, revision=None, cache_dir=None, local_files_only=False):
+        calls.append((f, revision, local_files_only))
+        if local_files_only and f not in cached:
+            raise LocalEntryNotFoundError("miss")
+        cached.add(f)
+        return str(tmp_path / "snap" / f)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
+    with pytest.raises(asr_mlx.NotCached):
+        asr_mlx.ensure(repo, log=None)
+    assert asr_mlx.ensure(repo, log=logs.append) == tmp_path / "snap"
+    assert logs == [f"downloading models: {repo} (GPU), one time only"]
+    assert all(rev == models.MLX_REVISIONS[repo] for _, rev, _ in calls)
+    calls.clear()
+    assert asr_mlx.ensure(repo, log=None) == tmp_path / "snap"
+    assert all(offline for *_, offline in calls)

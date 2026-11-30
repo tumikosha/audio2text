@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from audio2text import asr, diarize, media, models, pipeline, vad
+from audio2text import asr, asr_mlx, diarize, media, models, pipeline, vad
 from audio2text.media import SR
 
 
@@ -85,3 +85,62 @@ def test_transcribe_file_user_folder(monkeypatch, tmp_path):
                                    model=models.AsrChoice("my-model", folder=folder))
     assert asked == ["silero-vad", "nemo-titanet-small"] and dirs == [folder]
     assert doc["transcript"] == "локально, my-model"
+
+
+def test_transcribe_file_gpu(monkeypatch, tmp_path):
+    """GPU: the ONNX ASR model is not downloaded; the MLX model folder from asr_mlx.ensure is loaded."""
+    calls, logs = _fake(monkeypatch, 45.0, [])
+    asked = []
+    monkeypatch.setattr(models, "ensure_all", lambda ms, log=print: asked.extend(m.name for m in ms) or
+                        [m.name for m in ms])
+    monkeypatch.setattr(asr, "load_recognizer", lambda d, n: (_ for _ in ()).throw(AssertionError("cpu loaded")))
+    monkeypatch.setattr(asr_mlx, "ensure", lambda repo, log=print: tmp_path / repo)
+    loaded = []
+    monkeypatch.setattr(asr_mlx, "load_recognizer", lambda d: loaded.append(d) or "rec")
+    model = models.AsrChoice("m, GPU", model=models.ASR, mlx="org/m")
+    doc = pipeline.transcribe_file(tmp_path / "a.wav", log=logs.append, model=model)
+    assert asked == ["silero-vad", "nemo-titanet-small"] and loaded == [tmp_path / "org/m"]
+    assert doc["transcript"] == "локально, m, GPU"
+
+
+def _gpu_breaks(monkeypatch, tmp_path, error):
+    calls, logs = _fake(monkeypatch, 45.0, [])
+    asked = []
+    monkeypatch.setattr(models, "ensure_all", lambda ms, log=print: asked.extend(m.name for m in ms) or
+                        [m.name for m in ms])
+    monkeypatch.setattr(asr_mlx, "ensure", lambda repo, log=print: (_ for _ in ()).throw(error))
+    return asked, logs
+
+
+def test_transcribe_file_gpu_auto_falls_back_to_cpu(monkeypatch, tmp_path):
+    """auto: no network for the GPU model -> one log line, the cpu model, as before the GPU path existed."""
+    asked, logs = _gpu_breaks(monkeypatch, tmp_path, SystemExit("cannot download model: org/m: offline"))
+    doc = pipeline.transcribe_file(tmp_path / "a.wav", log=logs.append,
+                                   model=models.AsrChoice("m" + models.GPU_SUFFIX, model=models.ASR, mlx="org/m"))
+    assert "GPU recognition unavailable (cannot download model: org/m: offline), using cpu" in logs
+    assert asked == [models.ASR.name, "silero-vad", "nemo-titanet-small"]
+    assert doc["transcript"] == "локально, m"
+
+
+def test_transcribe_file_gpu_strict_fails(monkeypatch, tmp_path):
+    asked, logs = _gpu_breaks(monkeypatch, tmp_path, RuntimeError("metal"))
+    model = models.AsrChoice("m" + models.GPU_SUFFIX, model=models.ASR, mlx="org/m", strict=True)
+    try:
+        pipeline.transcribe_file(tmp_path / "a.wav", log=logs.append, model=model)
+    except SystemExit as e:
+        assert str(e) == "GPU recognition failed: RuntimeError: metal"
+    else:
+        raise AssertionError("must fail")
+    assert asked == []
+
+
+def test_transcribe_file_gpu_auto_load_error_falls_back(monkeypatch, tmp_path):
+    """auto: model is cached but MLX/Metal fails to load (or warm up) -> cpu."""
+    calls, logs = _fake(monkeypatch, 45.0, [])
+    monkeypatch.setattr(models, "ensure_all", lambda ms, log=print: [m.name for m in ms])
+    monkeypatch.setattr(asr_mlx, "ensure", lambda repo, log=print: tmp_path)
+    monkeypatch.setattr(asr_mlx, "load_recognizer", lambda d: (_ for _ in ()).throw(RuntimeError("metal")))
+    doc = pipeline.transcribe_file(tmp_path / "a.wav", log=logs.append,
+                                   model=models.AsrChoice("m" + models.GPU_SUFFIX, model=models.ASR, mlx="org/m"))
+    assert "GPU recognition unavailable (RuntimeError: metal), using cpu" in logs
+    assert doc["transcript"] == "локально, m"

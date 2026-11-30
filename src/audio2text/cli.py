@@ -65,6 +65,9 @@ def _args(argv):
     ap.add_argument("--model", metavar="M",
                     help=f"speech recognition model: {', '.join(models.ASR_MODELS)} "
                          f"(default {models.ASR_DEFAULT}) or a path to a model folder")
+    ap.add_argument("--device", choices=models.DEVICES, default="auto",
+                    help="where to run speech recognition: gpu (Mac with Apple Silicon), cpu, "
+                         "or auto (default: gpu when available)")
     ap.add_argument("--keep", action="store_true",
                     help="keep temporary files (downloaded audio) after a successful run")
     return ap.parse_args(argv)
@@ -121,7 +124,7 @@ def _save(jobs: list[tuple[str, Path, Path]]) -> None:
 
 
 def run(a, work: Path) -> int:
-    asr_model = models.resolve_asr(a.model)  # неверный --model падает до чтения файла и сети
+    asr_model = models.resolve_asr(a.model, a.device)  # неверный --model падает до чтения файла и сети
     url = sources.is_url(a.source)
     for on, ext in ((a.mp3, ".mp3"), (a.video, ".mp4")):
         if on and a.out and a.out.suffix.lower() == ext:

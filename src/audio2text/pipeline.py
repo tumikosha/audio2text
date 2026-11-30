@@ -7,7 +7,7 @@ from pathlib import Path
 
 from tqdm import tqdm
 
-from . import asr, diarize, media, models, vad
+from . import asr, asr_mlx, diarize, media, models, vad
 from .progress import spinner
 from .markdown import _hms
 
@@ -33,6 +33,24 @@ def _bar(dur: float, done: float = 0.0) -> tqdm:
                 bar_format="{desc}: {percentage:3.0f}%|{bar}| {n:.0f}/{total:.0f} s [{elapsed}<{remaining}]")
 
 
+def _gpu_recognizer(model: models.AsrChoice, log):
+    """Распознаватель MLX для model.mlx: из кэша, иначе скачать (строка о скачивании — не под спиннером).
+    Не скачался или не загрузился: явный --device gpu (strict) — ошибка; auto — строка в log и None (cpu)."""
+    try:
+        try:
+            folder = asr_mlx.ensure(model.mlx, log=None)
+        except asr_mlx.NotCached:
+            folder = asr_mlx.ensure(model.mlx, log=log)
+        with spinner("loading models"):
+            return asr_mlx.load_recognizer(folder)
+    except (SystemExit, Exception) as e:  # SystemExit — ошибка скачивания из asr_mlx.ensure
+        reason = e.code if isinstance(e, SystemExit) else f"{type(e).__name__}: {e}"
+        if model.strict:
+            raise SystemExit(f"GPU recognition failed: {reason}")
+        log(f"GPU recognition unavailable ({reason}), using cpu")
+        return None
+
+
 def transcribe_file(path: Path, log=print, model: models.AsrChoice | None = None) -> dict:
     """Файл -> {"source", "transcript", "audio_s", "speakers", "segments"}. Аудио читается до загрузки моделей:
     не медиафайл падает сразу, без скачивания 0.5 ГБ. model — из models.resolve_asr; None — по умолчанию."""
@@ -40,14 +58,18 @@ def transcribe_file(path: Path, log=print, model: models.AsrChoice | None = None
     with spinner("reading audio"):
         audio = media.load_audio(path)
     dur = len(audio) / media.SR
-    if model.folder:
+    n = asr.threads()
+    rec = _gpu_recognizer(model, log) if model.mlx else None
+    if model.mlx and rec is None:
+        model = models.cpu_choice(model)
+    if model.folder or model.mlx:  # своя папка или GPU: ONNX-модель распознавания не качается
         vad_dir, spk_dir = models.ensure_all([models.VAD, models.SPEAKER], log=log)
         asr_dir = model.folder
     else:
         asr_dir, vad_dir, spk_dir = models.ensure_all([model.model, models.VAD, models.SPEAKER], log=log)
-    n = asr.threads()
     with spinner("loading models"):
-        rec = asr.load_recognizer(asr_dir, n)
+        if rec is None:
+            rec = asr.load_recognizer(asr_dir, n)
         extractor = diarize.load_extractor(spk_dir, n)
     t0 = time.monotonic()
     if dur <= HEAD_S:

@@ -1,7 +1,7 @@
 [project]
 name = "audio2text"
 version = "0.1.0"
-description = "Аудиофайл или ссылка YouTube в Markdown с говорящими, локально (sherpa-onnx)"
+description = "Аудиофайл или ссылка YouTube в Markdown с говорящими, локально (sherpa-onnx; на Apple Silicon — MLX)"
 requires-python = ">=3.12,<3.14"
 dependencies = [
     "sherpa-onnx>=2.0.3,<3",
@@ -9,6 +9,7 @@ dependencies = [
     "imageio-ffmpeg>=0.5,<1",
     "platformdirs>=4,<5",
     "tqdm>=4,<5",
+    "parakeet-mlx>=0.8,<1 ; platform_machine == 'arm64' and sys_platform == 'darwin' and platform_release >= '23'",
 ]
 
 [project.scripts]

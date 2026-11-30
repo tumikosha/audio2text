@@ -368,6 +368,27 @@ def test_transcribe_public_sample(vad_dir, asr_dir, sample_wav):
     assert all(s["text"] and 0 <= s["s"] < s["e"] for s in segs)
 
 
+@pytest.mark.models
+def test_mlx_recognizer_contract(sample_wav):
+    """GPU recognizer gives what asr.py needs: tokens with ▁, one start time per token, rising, inside the piece."""
+    from audio2text import asr_mlx, models
+    from audio2text.media import load_audio
+    if not asr_mlx.available():
+        pytest.skip("no Apple Silicon GPU / parakeet-mlx")
+    rec = asr_mlx.load_recognizer(asr_mlx.ensure(models.MLX_REPOS[models.ASR_DEFAULT]))
+    audio = load_audio(sample_wav)
+    st = rec.create_stream()
+    st.accept_waveform(SR, audio)
+    rec.decode_streams([st])
+    toks, ts = st.result.tokens, st.result.timestamps
+    assert toks and len(toks) == len(ts) and any(t.startswith("▁") for t in toks)
+    assert ts == sorted(ts) and 0 <= ts[0] and ts[-1] < len(audio) / SR
+    st = rec.create_stream()
+    st.accept_waveform(SR, np.zeros(10, np.float32))  # shorter than one frame: empty, no error
+    rec.decode_streams([st])
+    assert st.result.tokens == [] and st.result.timestamps == []
+
+
 def test_transcribe_given_chunks_skips_vad(monkeypatch, tmp_path):
     def no_vad(*a, **k):
         raise AssertionError("VAD must not run")

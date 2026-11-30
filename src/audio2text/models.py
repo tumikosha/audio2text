@@ -50,6 +50,15 @@ ASR_V2 = Model(
 
 ASR_MODELS = {"parakeet-tdt-0.6b-v3": ASR, "parakeet-tdt-0.6b-v2": ASR_V2}
 ASR_DEFAULT = "parakeet-tdt-0.6b-v3"
+# те же модели для GPU Apple Silicon (MLX, веса Hugging Face): имя из ASR_MODELS -> репозиторий
+MLX_REPOS = {"parakeet-tdt-0.6b-v3": "mlx-community/parakeet-tdt-0.6b-v3",
+             "parakeet-tdt-0.6b-v2": "mlx-community/parakeet-tdt-0.6b-v2"}
+# коммиты репозиториев MLX: веса не меняются молча, если репозиторий обновят
+MLX_REVISIONS = {"mlx-community/parakeet-tdt-0.6b-v3": "ed2b7e8c15f9aaa0b5772e2efb986255eaef7e15",
+                 "mlx-community/parakeet-tdt-0.6b-v2": "8ae155301e23d820d82aa60d24817c900e69e487"}
+AUTO_GPU_MIN_RAM = 16 << 30  # auto выбирает GPU только при такой памяти: модели fp32 нужно ~4 ГБ общей памяти
+DEVICES = ("auto", "cpu", "gpu")
+GPU_SUFFIX = ", GPU"  # к метке модели в строке «Транскрипт»
 
 VAD = Model(
     name="silero-vad",
@@ -72,10 +81,19 @@ SPEAKER = Model(
 
 @dataclass(frozen=True)
 class AsrChoice:
-    """Выбранная модель распознавания: model — качать (из списка), folder — готовая папка пользователя."""
+    """Выбранная модель распознавания: model — качать (из списка), folder — готовая папка пользователя,
+    mlx — репозиторий Hugging Face, если распознавание на GPU (тогда model не качается); strict — GPU задан
+    явно (--device gpu): сбой GPU — ошибка, а не переход на cpu."""
     label: str
     model: Model | None = None
     folder: Path | None = None
+    mlx: str | None = None
+    strict: bool = False
+
+
+def cpu_choice(choice: AsrChoice) -> AsrChoice:
+    """Та же модель на cpu (ONNX int8): запасной путь, когда GPU не загрузился."""
+    return AsrChoice(choice.label.removesuffix(GPU_SUFFIX), model=choice.model, folder=choice.folder)
 
 
 def asr_files(folder: Path) -> tuple[Path, Path, Path, Path]:
@@ -95,8 +113,31 @@ def asr_files(folder: Path) -> tuple[Path, Path, Path, Path]:
     return found[0], found[1], found[2], folder / "tokens.txt"
 
 
-def resolve_asr(spec: str | None) -> AsrChoice:
-    """--model: существующая папка, иначе имя из ASR_MODELS; None — модель по умолчанию."""
+def resolve_asr(spec: str | None, device: str = "cpu") -> AsrChoice:
+    """--model: существующая папка, иначе имя из ASR_MODELS; None — модель по умолчанию. device из DEVICES:
+    gpu — MLX на Apple Silicon (только модели из списка), auto — gpu, если возможно, иначе cpu."""
+    choice = _resolve_asr(spec)
+    if device == "cpu":
+        return choice
+    from .asr_mlx import available  # лениво: asr_mlx импортирует этот модуль
+    if device == "gpu" and choice.folder:
+        raise SystemExit("--device gpu works only with the built-in models; a model folder runs on cpu")
+    if device == "gpu" and not available():
+        raise SystemExit("--device gpu needs a Mac with Apple Silicon and the parakeet-mlx package")
+    if choice.folder or not available() or (device == "auto" and _ram() < AUTO_GPU_MIN_RAM):
+        return choice
+    return AsrChoice(choice.label + GPU_SUFFIX, model=choice.model, mlx=MLX_REPOS[choice.label],
+                     strict=device == "gpu")
+
+
+def _ram() -> int:
+    try:
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    except (ValueError, OSError, AttributeError):
+        return 0
+
+
+def _resolve_asr(spec: str | None) -> AsrChoice:
     if spec is None:
         return AsrChoice(ASR_DEFAULT, model=ASR_MODELS[ASR_DEFAULT])
     folder = Path(spec).expanduser()

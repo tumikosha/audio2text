@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from audio2text import cli, media, pipeline, sources
+from audio2text import cli, media, models, pipeline, sources
 
 URL = "https://www.youtube.com/watch?v=abc"
 INFO = {"title": "Лекция: тема/1", "duration": 75}
@@ -162,11 +162,16 @@ def test_cli_help_exit_zero():
 
 
 @pytest.mark.models
-def test_end_to_end_public_sample(sample_wav, iso):
-    assert cli.main([str(sample_wav)]) == 0
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+def test_end_to_end_public_sample(sample_wav, iso, device):
+    from audio2text import asr_mlx
+    if device == "gpu" and not asr_mlx.available():
+        pytest.skip("no Apple Silicon GPU / parakeet-mlx")
+    assert cli.main([str(sample_wav), "--device", device]) == 0
     text = (iso / "en.md").read_text(encoding="utf-8")
-    assert "- Транскрипт: локально, parakeet-tdt-0.6b-v3\n" in text
-    assert "**SPEAKER_00**" in text
+    label = "parakeet-tdt-0.6b-v3" + (", GPU" if device == "gpu" else "")
+    assert f"- Транскрипт: локально, {label}\n" in text
+    assert "**SPEAKER_00**" in text and "ask what you can do for your country" in text
 
 
 def test_cli_unknown_model_fails_before_work(tmp_path, monkeypatch, capsys):
@@ -190,8 +195,23 @@ def test_cli_model_passed_to_pipeline(tmp_path, monkeypatch, iso):
     got = []
     monkeypatch.setattr(pipeline, "transcribe_file", lambda path, log=print, model=None: got.append(model) or
                         _doc(path))
-    assert cli.main([str(src), "--model", "parakeet-tdt-0.6b-v2"]) == 0
+    assert cli.main([str(src), "--model", "parakeet-tdt-0.6b-v2", "--device", "cpu"]) == 0
     assert got[0].label == "parakeet-tdt-0.6b-v2" and got[0].model.name == "parakeet-tdt-0.6b-v2-int8"
+    assert got[0].mlx is None
+
+
+@pytest.mark.parametrize("gpu, mlx", [(True, "mlx-community/parakeet-tdt-0.6b-v3"), (False, None)])
+def test_cli_device_auto(tmp_path, monkeypatch, iso, gpu, mlx):
+    from audio2text import asr_mlx
+    src = tmp_path / "a.wav"
+    src.write_bytes(b"x")
+    got = []
+    monkeypatch.setattr(asr_mlx, "available", lambda: gpu)
+    monkeypatch.setattr(models, "_ram", lambda: 32 << 30)
+    monkeypatch.setattr(pipeline, "transcribe_file", lambda path, log=print, model=None: got.append(model) or
+                        _doc(path))
+    assert cli.main([str(src)]) == 0
+    assert got[0].mlx == mlx
 
 
 def _fake_mp3(monkeypatch, calls):
