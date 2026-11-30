@@ -180,12 +180,13 @@ def run(a, work: Path) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    print ("-"*20)
     for stream in (sys.stdout, sys.stderr):  # консоль Windows в cp1251/cp866: не падать на символах из названий
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="replace")
     args = sys.argv[1:] if argv is None else argv
     if not {"-V", "--version"} & set(args):  # версия до разбора: видна и при ошибке аргументов, и с -h
-        print(f"audio2text {_version()}", flush=True)
+        print(f"## audio2text {_version()}", flush=True)
     a = _args(args)
     work = None
     try:
